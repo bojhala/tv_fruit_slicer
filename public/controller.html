@@ -3,95 +3,179 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>Sword Controller</title>
+  <title>Camera Hand Slicer</title>
   <style>
     body {
       margin: 0; background: #111; color: #fff; font-family: sans-serif;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
-      height: 100vh; text-align: center; user-select: none;
+      height: 100vh; text-align: center; user-select: none; overflow: hidden;
     }
     input, button {
       font-size: 1.2rem; padding: 14px 24px; margin: 10px; border-radius: 10px; border: none;
     }
     input { width: 160px; text-align: center; letter-spacing: 4px; font-weight: bold; }
     #connectBtn { background: #00e676; color: #000; font-weight: bold; }
-    #calibrateBtn {
-      display: none; width: 80vw; height: 45vh; background: #2979ff;
-      color: white; font-size: 1.5rem; font-weight: bold; border-radius: 20px;
-      transition: background 0.15s, transform 0.1s;
+    #cameraWrap {
+      display: none; position: relative; width: 90vw; max-width: 480px;
+      aspect-ratio: 4 / 3; border-radius: 16px; overflow: hidden; border: 2px solid #2979ff;
     }
-    #calibrateBtn:active { transform: scale(0.97); }
+    video, canvas {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+      object-fit: cover; transform: scaleX(-1); /* Mirror selfie preview */
+    }
     #status { color: #aaa; margin-top: 10px; padding: 0 16px; }
-    #debug { color: #8bc34a; font-size: 0.9rem; margin-top: 8px; font-family: monospace; }
+    #debug { color: #8bc34a; font-size: 0.9rem; margin-top: 6px; font-family: monospace; }
   </style>
 </head>
 <body>
   <div id="setup">
-    <h2>🗡️ Phone Sword</h2>
+    <h2>✋ Hand Gesture Slicer</h2>
     <input id="codeInput" type="tel" maxlength="4" placeholder="CODE" />
     <br />
-    <button id="connectBtn">Connect to TV</button>
+    <button id="connectBtn">Start Camera & Connect</button>
   </div>
 
-  <button id="calibrateBtn">POINT AT TV CENTER<br><small>(Tap to Recenter)</small></button>
+  <div id="cameraWrap">
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
   <div id="status">Connecting to server...</div>
   <div id="debug"></div>
 
-  <script>
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}`);
+  <script type="module">
+    import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 
-    let baseX = 0, baseY = 0;
-    let rawX = 0, rawY = 0;
-    let swingSpeed = 0;
+    let ws;
     let connected = false;
-    let sensorSource = 'none';
-    let needsInitialRecenter = false;
+    let handLandmarker = null;
+    let prevX = 0.5, prevY = 0.5, prevTime = performance.now();
 
     const connectBtn = document.getElementById('connectBtn');
-    const calibrateBtn = document.getElementById('calibrateBtn');
     const status = document.getElementById('status');
     const debug = document.getElementById('debug');
+    const video = document.getElementById('webcam');
+    const canvas = document.getElementById('overlay');
+    const ctx = canvas.getContext('2d');
 
-    ws.onopen = () => {
-      status.textContent = 'Enter the 4-digit code shown on your TV';
-    };
-
-    ws.onclose = () => {
-      connected = false;
-      status.textContent = 'Disconnected from server. Refresh page to reconnect.';
-    };
-
-    ws.onmessage = (e) => {
-      const msg = JSON.parse(e.data);
-      if (msg.type === 'joined') {
-        connected = true;
-        needsInitialRecenter = true;
-        document.getElementById('setup').style.display = 'none';
-        calibrateBtn.style.display = 'block';
-        status.textContent = 'Connected! Point phone at TV center & tap blue box.';
-        recenter();
-      } else if (msg.type === 'error') {
-        status.textContent = msg.message;
-      }
-    };
-
-    function recenter() {
-      baseX = rawX;
-      baseY = rawY;
-      if (navigator.vibrate) navigator.vibrate(40);
-
-      calibrateBtn.style.background = '#00c853';
-      calibrateBtn.innerHTML = 'CENTERED!<br><small>(Swing phone or tap again to recenter)</small>';
-      setTimeout(() => {
-        calibrateBtn.style.background = '#2979ff';
-        calibrateBtn.innerHTML = 'POINT AT TV CENTER<br><small>(Tap to Recenter)</small>';
-      }, 600);
+    function connectWebSocket() {
+      ws = new WebSocket(`wss://${location.host}`);
+      ws.onopen = () => {
+        status.textContent = 'Enter the 4-digit code shown on your TV';
+      };
+      ws.onclose = () => {
+        connected = false;
+        status.textContent = 'Disconnected — retrying in 3s...';
+        setTimeout(connectWebSocket, 3000);
+      };
+      ws.onmessage = (e) => {
+        const msg = JSON.parse(e.data);
+        if (msg.type === 'joined') {
+          connected = true;
+          document.getElementById('setup').style.display = 'none';
+          document.getElementById('cameraWrap').style.display = 'block';
+          status.textContent = 'Prop phone by TV facing players & wave your hand!';
+          requestAnimationFrame(trackLoop);
+        } else if (msg.type === 'error') {
+          status.textContent = msg.message;
+        }
+      };
     }
 
-    calibrateBtn.addEventListener('click', recenter);
+    connectWebSocket();
+
+    async function initHandTracker() {
+      status.textContent = 'Loading AI hand tracking model...';
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      handLandmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 1
+      });
+    }
 
     connectBtn.addEventListener('click', async () => {
-      if (ws.readyState !== WebSocket.OPEN) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
         status.textContent = 'Still connecting to server—wait 3 seconds and tap again.';
-        
+        return;
+      }
+
+      if ('wakeLock' in navigator) {
+        try { await navigator.wakeLock.request('screen'); } catch {}
+      }
+
+      try {
+        if (!handLandmarker) await initHandTracker();
+        status.textContent = 'Requesting front camera...';
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+
+        const code = document.getElementById('codeInput').value.trim();
+        ws.send(JSON.stringify({ type: 'join_room', code }));
+      } catch (err) {
+        status.textContent = 'Camera/AI error: ' + err.message;
+      }
+    });
+
+    function trackLoop() {
+      if (!connected) return;
+
+      if (video.readyState >= 2 && handLandmarker) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const now = performance.now();
+        const results = handLandmarker.detectForVideo(video, now);
+
+        if (results.landmarks && results.landmarks.length > 0) {
+          // Landmark 8 is the index fingertip
+          const tip = results.landmarks[0][8];
+
+          // Mirror X so moving hand right moves blade right on TV
+          const x = Math.min(1, Math.max(0, 1 - tip.x));
+          const y = Math.min(1, Math.max(0, tip.y));
+
+          // Calculate hand velocity in screen-units/sec, scaled to match gyro speed (0-600)
+          const dt = Math.max(0.016, (now - prevTime) / 1000);
+          const dist = Math.hypot(x - prevX, y - prevY);
+          const speed = Math.min(800, (dist / dt) * 220);
+
+          prevX = x;
+          prevY = y;
+          prevTime = now;
+
+          // Draw green tracking dot on fingertip preview
+          ctx.fillStyle = '#00e676';
+          ctx.beginPath();
+          ctx.arc(tip.x * canvas.width, tip.y * canvas.height, 12, 0, Math.PI * 2);
+          ctx.fill();
+
+          debug.textContent = `HAND X: ${x.toFixed(2)} | Y: ${y.toFixed(2)} | Speed: ${Math.round(speed)}`;
+
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: 'swing',
+              x: Number(x.toFixed(4)),
+              y: Number(y.toFixed(4)),
+              speed: Number(speed.toFixed(2))
+            }));
+          }
+        } else {
+          debug.textContent = 'No hand in frame — raise open hand in front of camera';
+        }
+      }
+
+      requestAnimationFrame(trackLoop);
+    }
+  </script>
+</body>
+</html>
