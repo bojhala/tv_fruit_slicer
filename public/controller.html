@@ -43,6 +43,10 @@
   <div id="debug"></div>
 
   <script>
+    window.onerror = (msg, src, line) => {
+      document.getElementById('status').textContent = `Script error (line ${line}): ${msg}`;
+    };
+
     let ws;
     let connected = false;
     let handLandmarker = null;
@@ -55,7 +59,6 @@
     const canvas = document.getElementById('overlay');
     const ctx = canvas.getContext('2d');
 
-    // 1. Connect WebSocket immediately without waiting for external CDN scripts
     function connectWebSocket() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${location.host}`;
@@ -68,11 +71,8 @@
         return;
       }
 
-      // If Render is still waking up after 8s, retry cleanly
       const timeout = setTimeout(() => {
-        if (ws.readyState !== WebSocket.OPEN) {
-          ws.close();
-        }
+        if (ws.readyState !== WebSocket.OPEN) ws.close();
       }, 8000);
 
       ws.onopen = () => {
@@ -107,7 +107,6 @@
 
     connectWebSocket();
 
-    // 2. Load MediaPipe dynamically when user taps Start
     async function initHandTracker() {
       status.textContent = 'Loading AI hand tracking model...';
       const visionModule = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14");
@@ -128,7 +127,7 @@
 
     connectBtn.addEventListener('click', async () => {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        status.textContent = 'Server still waking up — wait a few seconds until it asks for CODE.';
+        status.textContent = 'Server still waking up — wait until it asks for CODE.';
         return;
       }
 
@@ -142,16 +141,15 @@
         try { await navigator.wakeLock.request('screen'); } catch {}
       }
 
-      try         status.textContent = 'Requesting camera...';
+      try {
+        status.textContent = 'Requesting camera...';
         let stream;
         try {
-          // Try front selfie camera first
           stream = await navigator.mediaDevices.getUserMedia({
             video: { facingMode: 'user' },
             audio: false
           });
         } catch {
-          // Fallback to any available camera if facingMode 'user' isn't matched
           stream = await navigator.mediaDevices.getUserMedia({
             video: true,
             audio: false
@@ -160,12 +158,11 @@
         video.srcObject = stream;
         await video.play();
 
-
         if (!handLandmarker) await initHandTracker();
 
         ws.send(JSON.stringify({ type: 'join_room', code }));
       } catch (err) {
-        status.textContent = 'Error: ' + err.message;
+        status.textContent = 'Camera/AI error: ' + err.message;
       }
     });
 
@@ -183,7 +180,7 @@
         if (results.landmarks && results.landmarks.length > 0) {
           const tip = results.landmarks[0][8];
           const x = Math.min(1, Math.max(0, 1 - tip.x));
-          const y = Math.min(1, Math.max(0, 1 - (1 - tip.y))); // tip.y top=0, bottom=1
+          const y = Math.min(1, Math.max(0, tip.y));
 
           const dt = Math.max(0.016, (now - prevTime) / 1000);
           const dist = Math.hypot(x - prevX, y - prevY);
