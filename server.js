@@ -10,6 +10,11 @@ const wss = new WebSocket.Server({ server });
 
 app.use(express.static(path.join(__dirname, 'public')));
 
+// Route the main URL (/) directly to tv.html
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'tv.html'));
+});
+
 // Store active rooms: { "1234": { tv: ws, phone: ws } }
 const rooms = {};
 
