@@ -18,8 +18,11 @@
     #calibrateBtn {
       display: none; width: 80vw; height: 45vh; background: #2979ff;
       color: white; font-size: 1.5rem; font-weight: bold; border-radius: 20px;
+      transition: background 0.15s, transform 0.1s;
     }
-    #status { color: #aaa; margin-top: 10px; }
+    #calibrateBtn:active { transform: scale(0.97); }
+    #status { color: #aaa; margin-top: 10px; padding: 0 16px; }
+    #debug { color: #666; font-size: 0.85rem; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -31,7 +34,8 @@
   </div>
 
   <button id="calibrateBtn">POINT AT TV CENTER<br><small>(Tap to Recenter)</small></button>
-  <div id="status">Enter the 4-digit code shown on your TV</div>
+  <div id="status">Connecting to server...</div>
+  <div id="debug"></div>
 
   <script>
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -41,18 +45,31 @@
     let currentAlpha = 0, currentBeta = 0;
     let swingSpeed = 0;
     let connected = false;
+    let hasSensorData = false;
+    let needsInitialRecenter = false;
 
     const connectBtn = document.getElementById('connectBtn');
     const calibrateBtn = document.getElementById('calibrateBtn');
     const status = document.getElementById('status');
+    const debug = document.getElementById('debug');
+
+    ws.onopen = () => {
+      status.textContent = 'Enter the 4-digit code shown on your TV';
+    };
+
+    ws.onclose = () => {
+      connected = false;
+      status.textContent = 'Disconnected from server. Refresh page to reconnect.';
+    };
 
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
       if (msg.type === 'joined') {
         connected = true;
+        needsInitialRecenter = true;
         document.getElementById('setup').style.display = 'none';
         calibrateBtn.style.display = 'block';
-        status.textContent = 'Connected! Point at TV center & tap blue button.';
+        status.textContent = 'Connected! Point phone at TV center & tap blue box.';
         recenter();
       } else if (msg.type === 'error') {
         status.textContent = msg.message;
@@ -63,12 +80,28 @@
       baseAlpha = currentAlpha;
       baseBeta = currentBeta;
       if (navigator.vibrate) navigator.vibrate(40);
+
+      // Flash green and update text so you get clear feedback on tap
+      calibrateBtn.style.background = '#00c853';
+      calibrateBtn.innerHTML = 'CENTERED!<br><small>(Swing phone or tap again to recenter)</small>';
+      setTimeout(() => {
+        calibrateBtn.style.background = '#2979ff';
+        calibrateBtn.innerHTML = 'POINT AT TV CENTER<br><small>(Tap to Recenter)</small>';
+      }, 600);
+
+      if (!hasSensorData) {
+        status.textContent = 'Warning: No gyroscope data received. Check Chrome Motion Sensor permissions.';
+      }
     }
 
     calibrateBtn.addEventListener('click', recenter);
 
     connectBtn.addEventListener('click', async () => {
-      // Request sensor permissions (required for iOS 13+)
+      if (ws.readyState !== WebSocket.OPEN) {
+        status.textContent = 'Still connecting to server—wait 3 seconds and tap again.';
+        return;
+      }
+
       if (typeof DeviceOrientationEvent?.requestPermission === 'function') {
         const perm = await DeviceOrientationEvent.requestPermission();
         if (perm !== 'granted') return alert('Motion permission denied');
@@ -77,7 +110,6 @@
         await DeviceMotionEvent.requestPermission();
       }
 
-      // Keep phone screen awake while swinging
       if ('wakeLock' in navigator) {
         try { await navigator.wakeLock.request('screen'); } catch {}
       }
@@ -97,18 +129,26 @@
     function startSensors() {
       window.addEventListener('deviceorientation', (e) => {
         if (e.alpha === null || e.beta === null) return;
+        hasSensorData = true;
         currentAlpha = e.alpha;
         currentBeta = e.beta;
 
-        if (!connected) return;
+        // Auto-center on the very first real gyroscope reading after joining
+        if (needsInitialRecenter) {
+          baseAlpha = currentAlpha;
+          baseBeta = currentBeta;
+          needsInitialRecenter = false;
+        }
 
-        // Map +/- 35 degrees of wrist turn to 0..1 screen coordinates
+        if (!connected || ws.readyState !== WebSocket.OPEN) return;
+
         const yawDiff = normalizeAngleDiff(currentAlpha, baseAlpha);
         const pitchDiff = normalizeAngleDiff(currentBeta, baseBeta);
 
-        // Moving hand right decreases alpha on most phones, so invert yawDiff
         const x = Math.min(1, Math.max(0, 0.5 - (yawDiff / 70)));
         const y = Math.min(1, Math.max(0, 0.5 - (pitchDiff / 60)));
+
+        debug.textContent = `X: ${x.toFixed(2)} | Y: ${y.toFixed(2)} | Speed: ${Math.round(swingSpeed)}`;
 
         ws.send(JSON.stringify({
           type: 'swing',
@@ -121,7 +161,6 @@
       window.addEventListener('devicemotion', (e) => {
         const rot = e.rotationRate;
         if (!rot) return;
-        // Total angular velocity (deg/s) determines if it's a slash vs gentle aim
         swingSpeed = Math.hypot(rot.alpha || 0, rot.beta || 0, rot.gamma || 0);
       });
     }
